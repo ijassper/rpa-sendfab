@@ -3,179 +3,144 @@ import requests
 import json
 import pandas as pd
 import urllib3
+import os
+from dotenv import load_dotenv
 
-# SSL 경고 메시지 숨김 (verify=False 사용 시 발생하는 경고 차단)
+# 1. 보안 경고 무시 및 설정 로드
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+load_dotenv()
 
-# 페이지 기본 설정
-st.set_page_config(
-    page_title="BigData Query Dashboard",
-    page_icon="📊",
-    layout="wide"
-)
+st.set_page_config(page_title="Samsung Datalake Pro", layout="wide")
 
-BASE_URL = "http://bigdataquery.datalake.ss.net"
+# --- 설정 정보 ---
+BASE_URL = "http://bigdataquery.datalake.samsung.net"
+PROJECT_ID = "default"
 
-# -----------------------------------------------------------------------------
-# 세션 상태(Session State) 초기화
-# -----------------------------------------------------------------------------
-if "auth_token" not in st.session_state:
-    st.session_state["auth_token"] = None
+# --- [세션 상태 초기화] 토큰 등을 메모리에 저장 ---
+if 'access_token' not in st.session_state:
+    st.session_state.access_token = None
+if 'refresh_token' not in st.session_state:
+    st.session_state.refresh_token = None
 
-# -----------------------------------------------------------------------------
-# 사이드바: 로그인 및 API 접속 정보
-# -----------------------------------------------------------------------------
-st.sidebar.title("🔐 API 인증 설정")
+# --- [함수 1] 로그인 ---
+def login(username, password):
+    url = f"{BASE_URL}/api/auth/v1/tokens/login"
+    payload = {"name": username, "password": password}
+    headers = {"Content-Type": "application/json"}
+    
+    try:
+        response = requests.post(url, data=json.dumps(payload), headers=headers, verify=False, timeout=10)
+        if response.status_code == 200:
+            res_data = response.json()
+            st.session_state.access_token = res_data.get("access_token")
+            st.session_state.refresh_token = res_data.get("refresh_token")
+            return True
+        return False
+    except Exception as e:
+        st.error(f"접속 오류: {e}")
+        return False
 
-user_name = st.sidebar.text_input("AD 계정 ID", value="", placeholder="예: john.doe")
-user_pw = st.sidebar.text_input("AD 계정 비밀번호", type="password")
-project_id = st.sidebar.text_input("Project ID", value="my_project_id")
+# --- [함수 2] 토큰 갱신 (401 에러 대비) ---
+def refresh_access_token():
+    url = f"{BASE_URL}/api/auth/v1/tokens/refresh"
+    headers = {"Authorization": f"Bearer {st.session_state.refresh_token}"}
+    
+    try:
+        response = requests.get(url, headers=headers, verify=False)
+        if response.status_code == 200:
+            st.session_state.access_token = response.json().get("access_token")
+            return True
+        return False
+    except:
+        return False
 
-if st.sidebar.button("🔑 로그인 및 토큰 발급"):
-    if not user_name or not user_pw:
-        st.sidebar.error("아이디와 비밀번호를 모두 입력해주세요.")
-    else:
-        login_url = f"{BASE_URL}/api_auth/v1/tokens/login"
-        headers = {"Content-Type": "application/json"}
-        payload = {
-            "name": user_name,
-            "password": user_pw
+# --- [함수 3] 데이터 조회 (자동 갱신 로직 포함) ---
+def run_query(table_name, step, process, eqpid):
+    url = f"{BASE_URL}/api/query/v1/projects/{PROJECT_ID}/queries"
+    
+    payload = {
+        "query": {
+            "select": ["*"],
+            "table_name": table_name,
+            "filter": {
+                "step": {"$eq": step},
+                "process": {"$eq": process},
+                "eqpid": {"$eq": eqpid},
+                "chamberid": {"$eq": "_"}
+            },
+            "target": "realtimedb"
         }
-        
-        try:
-            with st.spinner("로그인 중..."):
-                response = requests.post(
-                    url=login_url,
-                    data=json.dumps(payload, default=str),
-                    headers=headers,
-                    verify=False,
-                    timeout=10
-                )
-            
-            if response.status_code == 200:
-                res_data = response.json()
-                # API 응답에서 토큰 추출 (응답 구조에 따라 token 필드명 수정 가능)
-                st.session_state["auth_token"] = res_data.get("token") or res_data.get("access_token")
-                st.sidebar.success("로그인 성공!")
-            else:
-                st.sidebar.error(f"로그인 실패 (HTTP {response.status_code}): {response.text}")
-        except Exception as e:
-            st.sidebar.error(f"접속 에러: {str(e)}")
-
-# 로그인 상태 표시
-if st.session_state["auth_token"]:
-    st.sidebar.info("🟢 토큰 보유 중 (인증 완료)")
-else:
-    st.sidebar.warning("🔴 인증되지 않음 (사이드바에서 먼저 로그인하세요)")
-
-# -----------------------------------------------------------------------------
-# 메인 화면: 데이터 조회 및 시각화
-# -----------------------------------------------------------------------------
-st.title("📊 BigData Query 실시간 데이터 조회")
-
-# 데이터 조회용 조건 폼
-with st.form("query_form"):
-    st.subheader("1. 조회 조건 설정")
+    }
+    params = {"show_sql": True}
     
-    col1, col2 = st.columns(2)
-    with col1:
-        table_name = st.text_input("테이블명 (Table Name)", value="smicdc_p2.trackinprevent")
-        step_val = st.text_input("STEP 필터", value="RWAF100R07")
-        process_val = st.text_input("PROCESS 필터", value="RKAF")
-    
-    with col2:
-        eqpid_val = st.text_input("EQPID 필터", value="MAFB591")
-        chamber_val = st.text_input("CHAMBERID 필터", value="_")
-        show_sql = st.checkbox("SQL 구문 출력 (show_sql)", value=True)
-        
-    submit_button = st.form_submit_button("🔍 데이터 조회 실행")
-
-# -----------------------------------------------------------------------------
-# 데이터 요청 및 결과 처리
-# -----------------------------------------------------------------------------
-if submit_button:
-    if not st.session_state["auth_token"]:
-        st.error("사이드바에서 먼저 로그인을 진행해 주세요.")
-    elif not project_id:
-        st.error("Project ID를 입력해 주세요.")
-    else:
-        headers = {
+    # 헤더 생성
+    def get_headers():
+        return {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {st.session_state['auth_token']}"  # 토큰 헤더 추가
+            "Authorization": f"Bearer {st.session_state.access_token}"
         }
+
+    # 첫 번째 시도
+    response = requests.post(url, headers=get_headers(), params=params, data=json.dumps(payload), verify=False)
+    
+    # 401(토큰만료) 발생 시 갱신 후 재시도
+    if response.status_code == 401:
+        if refresh_access_token():
+            response = requests.post(url, headers=get_headers(), params=params, data=json.dumps(payload), verify=False)
+    
+    if response.status_code == 200:
+        return response.json()
+    else:
+        st.error(f"조회 실패: {response.status_code}")
+        return None
+
+# --- [UI 화면 구성] ---
+st.title("🏭 Datalake 실시간 데이터 분석 (Auto-Refresh)")
+
+# 사이드바: 로그인 제어
+with st.sidebar:
+    st.header("🔐 인증 센터")
+    user_id = st.text_input("AD 아이디", value=os.getenv("AD_ID", "jy81.you"))
+    user_pw = st.text_input("비밀번호", type="password")
+    
+    if st.button("Datalake 로그인"):
+        if login(user_id, user_pw):
+            st.success("로그인 성공!")
+        else:
+            st.error("로그인 실패")
+
+# 로그인 되었을 때만 검색창 보여주기
+if st.session_state.access_token:
+    with st.form("search_form"):
+        st.subheader("🔍 공정 데이터 검색")
+        t_name = st.text_input("TABLE NAME", value="smicdc_p2.trackinprevent")
         
-        query_url = f"{BASE_URL}/api/query/v1/projects/{project_id}/queries"
-        params = {"show_sql": show_sql}
+        c1, c2, c3 = st.columns(3)
+        with c1: in_step = st.text_input("STEP", value="RWAF100R07")
+        with c2: in_process = st.text_input("PROCESS", value="RKAF")
+        with c3: in_eqpid = st.text_input("EQP ID", value="MAFB591")
         
-        # 문법 오류 수정 완료: "target" = "realtimedb" -> "target": "realtimedb"
-        payload = {
-            "query": {
-                "select": ["*"],
-                "table_name": table_name,
-                "filter": {
-                    "step": {"$eq": step_val},
-                    "process": {"$eq": process_val},
-                    "eqpid": {"$eq": eqpid_val},
-                    "chamberid": {"$eq": chamber_val}
-                },
-                "target": "realtimedb"
-            }
-        }
-        
-        try:
-            with st.spinner("빅데이터 레이크에서 데이터를 조회하는 중..."):
-                response = requests.post(
-                    url=query_url,
-                    headers=headers,
-                    params=params,
-                    data=json.dumps(payload, default=str),
-                    verify=False,
-                    timeout=30
-                )
+        submitted = st.form_submit_button("데이터 조회")
+
+    if submitted:
+        with st.spinner("데이터를 가져오는 중..."):
+            result = run_query(t_name, in_step, in_process, in_eqpid)
             
-            if response.status_code == 200:
-                res_json = response.json()
-                
-                # SQL 추출 및 표시
-                if show_sql and "sql" in res_json:
-                    st.subheader("📄 실행된 SQL")
-                    st.code(res_json.get("sql"), language="sql")
-                
-                # Pandas DataFrame 변환
-                data_rows = res_json.get("data", [])
-                schema_info = res_json.get("schema", {}).get("columns", {}).get("names", [])
-                
-                if data_rows:
-                    if schema_info:
-                        df = pd.DataFrame(data=data_rows, columns=schema_info)
-                    else:
-                        df = pd.DataFrame(data=data_rows)
+            if result:
+                # 데이터프레임 변환
+                try:
+                    cols = result.get("schema").get("columns").get("names")
+                    rows = result.get("data")
+                    df = pd.DataFrame(data=rows, columns=cols)
                     
-                    st.subheader(f"📈 조회 결과 (총 {len(df)} 건)")
-                    
-                    # 요약 지표 (Metrics)
-                    m_col1, m_col2, m_col3 = st.columns(3)
-                    m_col1.metric("총 레코드 수", f"{len(df):,} 개")
-                    m_col2.metric("컬럼 수", f"{len(df.columns)} 개")
-                    m_col3.metric("조회 상태", "SUCCESS")
-                    
-                    # 데이터 테이블 표시
+                    st.success(f"📊 {len(df)}건 로드 완료")
                     st.dataframe(df, use_container_width=True)
                     
-                    # CSV 다운로드 버튼
-                    csv_data = df.to_csv(index=False, encoding="utf-8-sig")
-                    st.download_button(
-                        label="📥 CSV 파일로 다운로드",
-                        data=csv_data,
-                        file_name=f"query_result_{step_val}.csv",
-                        mime="text/csv"
-                    )
-                else:
-                    st.warning("조회된 데이터가 없습니다 (0 rows returned).")
-                    
-            else:
-                st.error(f"데이터 조회 실패 (HTTP {response.status_code})")
-                st.json(response.json() if response.text else response.text)
-                
-        except Exception as e:
-            st.error(f"요청 중 오류가 발생했습니다: {str(e)}")
+                    # 다운로드 버튼
+                    csv = df.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
+                    st.download_button("📥 CSV 다운로드", data=csv, file_name="datalake_export.csv")
+                except Exception as e:
+                    st.error(f"데이터 처리 중 오류: {e}")
+                    st.json(result)
+else:
+    st.warning("사이드바에서 먼저 로그인을 진행해 주세요.")
